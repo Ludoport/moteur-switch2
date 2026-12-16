@@ -1,0 +1,771 @@
+diff --git a/src/common/CMakeLists.txt b/src/common/CMakeLists.txt
+index 242a70fdcc..c3003721df 100644
+--- a/src/common/CMakeLists.txt
++++ b/src/common/CMakeLists.txt
+@@ -150,6 +150,8 @@ add_library(
+     scm_rev.h
+     scope_exit.h
+     spin_recursive_mutex.h
++    srw_shared_mutex.cpp
++    srw_shared_mutex.h
+     scratch_buffer.h
+     settings.cpp
+     settings.h
+diff --git a/src/common/srw_shared_mutex.cpp b/src/common/srw_shared_mutex.cpp
+new file mode 100644
+index 0000000000..43e982e070
+--- /dev/null
++++ b/src/common/srw_shared_mutex.cpp
+@@ -0,0 +1,39 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#ifdef _WIN32
++
++#include <windows.h>
++
++#include "common/srw_shared_mutex.h"
++
++namespace Common {
++
++static_assert(sizeof(SRWLOCK) == sizeof(void*));
++
++static PSRWLOCK Srw(void*& storage) {
++    return reinterpret_cast<PSRWLOCK>(&storage);
++}
++
++void SharedMutex::lock() {
++    AcquireSRWLockExclusive(Srw(srw));
++}
++bool SharedMutex::try_lock() {
++    return TryAcquireSRWLockExclusive(Srw(srw)) != 0;
++}
++void SharedMutex::unlock() {
++    ReleaseSRWLockExclusive(Srw(srw));
++}
++void SharedMutex::lock_shared() {
++    AcquireSRWLockShared(Srw(srw));
++}
++bool SharedMutex::try_lock_shared() {
++    return TryAcquireSRWLockShared(Srw(srw)) != 0;
++}
++void SharedMutex::unlock_shared() {
++    ReleaseSRWLockShared(Srw(srw));
++}
++
++} // namespace Common
++
++#endif
+diff --git a/src/common/srw_shared_mutex.h b/src/common/srw_shared_mutex.h
+new file mode 100644
+index 0000000000..04b6c74787
+--- /dev/null
++++ b/src/common/srw_shared_mutex.h
+@@ -0,0 +1,35 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#pragma once
++
++#include <shared_mutex>
++
++namespace Common {
++
++/// A reader/writer lock for hot paths. On Windows it is a slim reader/writer lock (SRWLOCK):
++/// shared acquisitions do not serialise on an inner mutex as libc++'s std::shared_mutex does (a
++/// mutex plus condition variables), which made concurrent readers on every emulated core wait on
++/// each other. Elsewhere it is std::shared_mutex. Works with std::unique_lock and std::shared_lock.
++#ifdef _WIN32
++class SharedMutex {
++public:
++    SharedMutex() = default;
++    SharedMutex(const SharedMutex&) = delete;
++    SharedMutex& operator=(const SharedMutex&) = delete;
++
++    void lock();
++    bool try_lock();
++    void unlock();
++    void lock_shared();
++    bool try_lock_shared();
++    void unlock_shared();
++
++private:
++    void* srw = nullptr; ///< an SRWLOCK (one pointer, SRWLOCK_INIT is null)
++};
++#else
++using SharedMutex = std::shared_mutex;
++#endif
++
++} // namespace Common
+diff --git a/src/core/arm/dynarmic/arm_dynarmic_64.cpp b/src/core/arm/dynarmic/arm_dynarmic_64.cpp
+index 591606b7a2..f178136497 100644
+--- a/src/core/arm/dynarmic/arm_dynarmic_64.cpp
++++ b/src/core/arm/dynarmic/arm_dynarmic_64.cpp
+@@ -7,6 +7,8 @@
+ // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <cstdlib>
++#include <chrono>
+ #include <algorithm>
+ #include <atomic>
+ #include <mutex>
+@@ -147,6 +149,24 @@ void DynarmicCallbacks64::InstructionCacheOperationRaised(Dynarmic::A64::Instruc
+     m_parent.m_jit->HaltExecution(Dynarmic::HaltReason::CacheInvalidation);
+ }
+ 
++namespace {
++// A jump to a null pointer while the game starts up (MKW, rarely: a heap allocation it made at
++// boot came back empty). The yuzu_cmd supervisor (EDEN_NX2_CHILD=1) starts the game again when
++// this process exits with code 75. Later crashes are left to the usual handling.
++const auto process_start = std::chrono::steady_clock::now();
++void RequestEarlyCrashRestart(u64 pc) {
++    const char* child = std::getenv("EDEN_NX2_CHILD");
++    if (child == nullptr || child[0] != '1' || pc >= 0x10000 ||
++        std::chrono::steady_clock::now() - process_start > std::chrono::seconds{60}) {
++        return;
++    }
++    LOG_CRITICAL(Core_ARM, "[nx2] null jump during start-up: exiting with code 75 for a restart");
++    std::this_thread::sleep_for(std::chrono::milliseconds{300});
++    Common::Log::Stop();
++    std::_Exit(75);
++}
++} // namespace
++
+ void DynarmicCallbacks64::ExceptionRaised(u64 pc, Dynarmic::A64::Exception exception) {
+     switch (exception) {
+     case Dynarmic::A64::Exception::WaitForInterrupt:
+@@ -158,6 +178,7 @@ void DynarmicCallbacks64::ExceptionRaised(u64 pc, Dynarmic::A64::Exception excep
+         return;
+     case Dynarmic::A64::Exception::NoExecuteFault:
+         LOG_CRITICAL(Core_ARM, "Cannot execute instruction at unmapped address {:#016x}", pc);
++        RequestEarlyCrashRestart(pc);
+         ReturnException(pc, PrefetchAbort);
+         return;
+     default:
+@@ -454,7 +475,11 @@ bool ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
+         config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_UnfuseFMA;
+ #endif
+         config.fastmem_address_space_bits = 64;
+-        config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
++        // EDEN_NX2_GLOBAL_MONITOR=1 keeps exclusive accesses (LDXR/STXR) checked across cores
++        // (local test switch: guest lock-free code races without the global monitor).
++        if (const char* gm = std::getenv("EDEN_NX2_GLOBAL_MONITOR"); gm == nullptr || gm[0] != '1') {
++            config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
++        }
+         break;
+     // Paranoia mode for debugging optimizations
+     case Settings::CpuAccuracy::Paranoid:
+diff --git a/src/video_core/nvn/recorder.cpp b/src/video_core/nvn/recorder.cpp
+index cfe1723221..8642b42ab8 100644
+--- a/src/video_core/nvn/recorder.cpp
++++ b/src/video_core/nvn/recorder.cpp
+@@ -2033,10 +2033,13 @@ bool Recorder::BufferInitialize(u64 buffer_va, u64 memory_pool_va, u64 offset, u
+         if (size > Impl::BUFFER_SPAN_LARGE_LIMIT) {
+             impl->buffer_spans_large.push_back({begin, end, buffer->serial});
+         } else {
+-            const u64 first_chunk = begin >> Impl::BUFFER_SPAN_CHUNK_SHIFT;
+-            const u64 last_chunk = (end - 1) >> Impl::BUFFER_SPAN_CHUNK_SHIFT;
++            const bool fine = size <= Impl::BUFFER_SPAN_FINE_LIMIT;
++            const u64 shift = fine ? Impl::BUFFER_SPAN_FINE_SHIFT : Impl::BUFFER_SPAN_CHUNK_SHIFT;
++            auto& buckets = fine ? impl->buffer_span_fine : impl->buffer_span_chunks;
++            const u64 first_chunk = begin >> shift;
++            const u64 last_chunk = (end - 1) >> shift;
+             for (u64 chunk = first_chunk; chunk <= last_chunk; ++chunk) {
+-                impl->buffer_span_chunks[chunk].push_back({begin, end, buffer->serial});
++                buckets[chunk].push_back({begin, end, buffer->serial});
+             }
+         }
+     }
+@@ -2062,16 +2065,20 @@ void Recorder::BufferFinalize(u64 buffer_va) {
+             if (end - begin > Impl::BUFFER_SPAN_LARGE_LIMIT) {
+                 erase_serial(impl->buffer_spans_large);
+             } else {
+-                const u64 first_chunk = begin >> Impl::BUFFER_SPAN_CHUNK_SHIFT;
+-                const u64 last_chunk = (end - 1) >> Impl::BUFFER_SPAN_CHUNK_SHIFT;
++                const bool fine = end - begin <= Impl::BUFFER_SPAN_FINE_LIMIT;
++                const u64 shift =
++                    fine ? Impl::BUFFER_SPAN_FINE_SHIFT : Impl::BUFFER_SPAN_CHUNK_SHIFT;
++                auto& buckets = fine ? impl->buffer_span_fine : impl->buffer_span_chunks;
++                const u64 first_chunk = begin >> shift;
++                const u64 last_chunk = (end - 1) >> shift;
+                 for (u64 chunk = first_chunk; chunk <= last_chunk; ++chunk) {
+-                    const auto it = impl->buffer_span_chunks.find(chunk);
+-                    if (it == impl->buffer_span_chunks.end()) {
++                    const auto it = buckets.find(chunk);
++                    if (it == buckets.end()) {
+                         continue;
+                     }
+                     erase_serial(it->second);
+                     if (it->second.empty()) {
+-                        impl->buffer_span_chunks.erase(it);
++                        buckets.erase(it);
+                     }
+                 }
+             }
+@@ -2083,6 +2090,14 @@ void Recorder::BufferFinalize(u64 buffer_va) {
+ u32 Recorder::Impl::BufferBytesFrom(u64 address) {
+     const std::shared_lock lock{buffer_spans_mutex};
+     u64 end = 0;
++    if (const auto it = buffer_span_fine.find(address >> BUFFER_SPAN_FINE_SHIFT);
++        it != buffer_span_fine.end()) {
++        for (const BufferSpan& span : it->second) {
++            if (span.begin <= address && address < span.end) {
++                end = (std::max)(end, span.end);
++            }
++        }
++    }
+     if (const auto it = buffer_span_chunks.find(address >> BUFFER_SPAN_CHUNK_SHIFT);
+         it != buffer_span_chunks.end()) {
+         for (const BufferSpan& span : it->second) {
+diff --git a/src/video_core/nvn/recorder_impl.h b/src/video_core/nvn/recorder_impl.h
+index 4290185d01..90e1e3e796 100644
+--- a/src/video_core/nvn/recorder_impl.h
++++ b/src/video_core/nvn/recorder_impl.h
+@@ -21,6 +21,7 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++#include "common/srw_shared_mutex.h"
+ #include "common/boot_counter.h"
+ #include "common/container/unordered_map.h"
+ #include "common/logging.h"
+@@ -114,6 +115,8 @@ public:
+     }
+ 
+     T* Allocate() {
++        // Construct outside the slab mutex: guest cores make and drop objects concurrently.
++        std::unique_ptr<T> fresh{new T};
+         std::lock_guard lock{mutex};
+         u32 index;
+         if (!free_slots.empty()) {
+@@ -133,7 +136,7 @@ public:
+             chunks[chunk_index].store(chunk, std::memory_order_release);
+         }
+         Slot& slot = chunk->slots[index % CHUNK_SLOTS];
+-        T* object = new T;
++        T* object = fresh.release();
+         object->serial = MakeSerial(kind, slot.generation.load(), index);
+         slot.object.store(object, std::memory_order_release);
+         return object;
+@@ -172,8 +175,22 @@ public:
+     }
+ 
+     void Free(u64 serial) {
+-        std::lock_guard lifetime{live_locks[serial % live_locks.size()]};
+-        std::lock_guard lock{mutex};
++        // The oldest graveyard half is deleted after the locks are released: deleting thousands
++        // of objects under the slab mutex stalled every core making or dropping one (Zelda OoT
++        // drops thousands of buffers per frame).
++        std::vector<T*> expired;
++        {
++            std::lock_guard lifetime{live_locks[serial % live_locks.size()]};
++            std::lock_guard lock{mutex};
++            FreeLocked(serial, expired);
++        }
++        for (T* object : expired) {
++            delete object;
++        }
++    }
++
++private:
++    void FreeLocked(u64 serial, std::vector<T*>& expired) {
+         const u32 index = static_cast<u32>(serial);
+         const u32 chunk_index = index / CHUNK_SLOTS;
+         if (SerialKind(serial) != kind || chunk_index >= MAX_CHUNKS) {
+@@ -201,15 +218,12 @@ public:
+         graveyard.push_back(object);
+         if (graveyard.size() > GRAVEYARD_LIMIT) {
+             const size_t half = graveyard.size() / 2;
+-            for (size_t i = 0; i < half; ++i) {
+-                delete graveyard[i];
+-            }
++            expired.assign(graveyard.begin(), graveyard.begin() + half);
+             graveyard.erase(graveyard.begin(), graveyard.begin() + half);
+         }
+         free_slots.push_back(index);
+     }
+ 
+-private:
+     static constexpr u32 CHUNK_SLOTS = 1024;
+     static constexpr u32 MAX_CHUNKS = 4096;
+ 
+@@ -534,7 +548,13 @@ struct Recorder::Impl {
+     };
+     static constexpr u64 BUFFER_SPAN_CHUNK_SHIFT = 20; // 1 MiB buckets
+     static constexpr u64 BUFFER_SPAN_LARGE_LIMIT = u64{16} << 20;
+-    std::shared_mutex buffer_spans_mutex;
++    // Small buffers go in 4 KiB buckets: games that make and drop thousands of small buffers in
++    // the same MiB each frame (Zelda OoT) kept 1 MiB buckets thousands long, and every
++    // finalize scanned one under the exclusive lock while the other guest cores waited.
++    static constexpr u64 BUFFER_SPAN_FINE_SHIFT = 12;
++    static constexpr u64 BUFFER_SPAN_FINE_LIMIT = u64{4} << 10;
++    Common::SharedMutex buffer_spans_mutex;
++    std::unordered_map<u64, std::vector<BufferSpan>> buffer_span_fine;
+     std::unordered_map<u64, std::vector<BufferSpan>> buffer_span_chunks;
+     std::vector<BufferSpan> buffer_spans_large;
+     /// Bytes from `address` to the end of the largest live buffer object that holds it, saturated
+diff --git a/src/video_core/nvn/sink_gate.h b/src/video_core/nvn/sink_gate.h
+index 30fda8c3f5..86c279c2dd 100644
+--- a/src/video_core/nvn/sink_gate.h
++++ b/src/video_core/nvn/sink_gate.h
+@@ -5,6 +5,7 @@
+ 
+ #include <shared_mutex>
+ 
++#include "common/srw_shared_mutex.h"
+ #include "video_core/nvn/sink.h"
+ 
+ namespace VideoCommon::Nvn {
+@@ -62,7 +63,7 @@ public:
+     void NoteTextureHolders(TextureHolderReport&& report) override;
+ 
+ private:
+-    mutable std::shared_mutex mutex;
++    mutable Common::SharedMutex mutex; // read on every core for each sink call
+     Sink* target;
+ };
+ 
+diff --git a/src/video_core/renderer_vulkan/nvn/nvn_draw.cpp b/src/video_core/renderer_vulkan/nvn/nvn_draw.cpp
+index 4d17f5510c..4a7728aa23 100644
+--- a/src/video_core/renderer_vulkan/nvn/nvn_draw.cpp
++++ b/src/video_core/renderer_vulkan/nvn/nvn_draw.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-FileCopyrightText: Copyright 2026 Vortex727 (FUKKO)
+ // SPDX-License-Identifier: GPL-3.0-or-later AND MIT
+ 
++#include <unordered_set>
+ #include <algorithm>
+ #include <bit>
+ #include <cmath>
+@@ -3515,6 +3516,44 @@ bool DrawContext::PrepareDraw(u32 mode, u32 element_count, const IndexRange* ind
+             return false;
+         }
+     }
++    // Diagnostics: EDEN_NX2_NVN_SKIP_HASH=<bits>:<value> drops the draws whose programs' combined
++    // hash has those low bits (halving the programs to find one that faults the GPU); each newly
++    // dropped program set is logged.
++    static const std::pair<u32, u64> skip_hash = [] {
++        const char* v = std::getenv("EDEN_NX2_NVN_SKIP_HASH");
++        if (v == nullptr) {
++            return std::pair<u32, u64>{0, 0};
++        }
++        char* end = nullptr;
++        const u32 bits = static_cast<u32>(std::strtoul(v, &end, 10));
++        const u64 value = (end && *end == ':') ? std::strtoull(end + 1, nullptr, 10) : 0;
++        return std::pair<u32, u64>{bits, value};
++    }();
++    if (skip_hash.first != 0) {
++        u64 combined = 0;
++        std::array<u64, STAGE_COUNT> hashes{};
++        for (size_t i = 0; i < STAGE_COUNT; ++i) {
++            if (stages[i].program_serial == 0) {
++                continue;
++            }
++            const auto it = resources.program_hashes.find(stages[i].program_serial);
++            if (it != resources.program_hashes.end()) {
++                hashes[i] = it->second[i];
++                combined ^= it->second[i] * (0x9E3779B97F4A7C15ULL + i);
++            }
++        }
++        combined ^= combined >> 29;
++        const u64 mask = skip_hash.first >= 64 ? ~u64{0} : (u64{1} << skip_hash.first) - 1;
++        if ((combined & mask) == skip_hash.second) {
++            static std::unordered_set<u64> seen;
++            if (seen.insert(combined).second) {
++                LOG_INFO(Render_Vulkan, "[nvn] skip-hash drops programs {:016x} {:016x} {:016x} "
++                         "{:016x} {:016x} (combined {:016x})", hashes[0], hashes[1], hashes[2],
++                         hashes[3], hashes[4], combined);
++            }
++            return false;
++        }
++    }
+     cost_split.recorded = true;
+     return true;
+ }
+diff --git a/src/video_core/renderer_vulkan/nvn/nvn_exec.cpp b/src/video_core/renderer_vulkan/nvn/nvn_exec.cpp
+index a74ccec563..e97ebebeb0 100644
+--- a/src/video_core/renderer_vulkan/nvn/nvn_exec.cpp
++++ b/src/video_core/renderer_vulkan/nvn/nvn_exec.cpp
+@@ -3759,10 +3759,21 @@ bool Recorder::Restandin(Storage& s, AstcStandin standin, bool deferred) {
+         auto old_views = std::make_shared<std::vector<vk::ImageView>>(
+             impl.draw_resources ? impl.draw_resources->TakeStorageViews(s)
+                                 : std::vector<vk::ImageView>{});
+-        impl.retired.push_back({flight.seq, [old_image, old_views]() mutable {
+-                                    old_views->clear();
+-                                    *old_image = vk::Image{};
+-                                }});
++        // Diagnostics: EDEN_NX2_NVN_LEAK_RESTANDIN=1 keeps the replaced images and views alive.
++        static const bool leak = [] {
++            const char* v = std::getenv("EDEN_NX2_NVN_LEAK_RESTANDIN");
++            return v != nullptr && v[0] == '1';
++        }();
++        if (leak) {
++            static std::vector<std::shared_ptr<void>> kept;
++            kept.push_back(old_image);
++            kept.push_back(old_views);
++        } else {
++            impl.retired.push_back({flight.seq, [old_image, old_views]() mutable {
++                                        old_views->clear();
++                                        *old_image = vk::Image{};
++                                    }});
++        }
+         s.image = vk::Image{};
+         impl.UnaccountImage(s);
+     }
+@@ -3794,7 +3805,7 @@ bool Recorder::RefitStandin(Storage& s, const u8* data, u64 size) {
+             // The first blocks of a stand-in created over zero bytes choose its format.
+             s.standin_empty = false;
+             s.standin_class = channels;
+-            const AstcStandin chosen = SmartStandinFor(channels, srgb, impl.smart_bc);
++            const AstcStandin chosen = SmartFilterFor(s, SmartStandinFor(channels, srgb, impl.smart_bc));
+             return chosen == current || Restandin(s, chosen, true);
+         }
+         if (!empty && !StandinHolds(current, channels)) {
+@@ -3818,7 +3829,7 @@ bool Recorder::RefitStandin(Storage& s, const u8* data, u64 size) {
+     // This upload was forced by an sRGB view. The draw needs the compatible image now.
+     if (s.standin_srgb_view && (current == AstcStandin::Bc4 || current == AstcStandin::Bc5)) {
+         s.pending_standin.reset();
+-        return Restandin(s, SmartStandinFor(s.standin_class, true, impl.smart_bc));
++        return Restandin(s, SmartFilterFor(s, SmartStandinFor(s.standin_class, true, impl.smart_bc)));
+     }
+     return true;
+ }
+@@ -7300,7 +7311,19 @@ void Recorder::LogOp(VC::Op op, const void* payload, size_t payload_size) {
+         break;
+     case VC::Op::Draw:
+     case VC::Op::DrawIndexed:
+-        line(op == VC::Op::Draw ? "Draw" : "DrawIndexed");
++        if (op == VC::Op::DrawIndexed && payload_size >= sizeof(VC::DrawIndexedPayload)) {
++            const auto* p = static_cast<const VC::DrawIndexedPayload*>(payload);
++            line(fmt::format("DrawIndexed count {} inst {} ind {:#x} cnt {:#x} max {} stride {} idx {:#x}",
++                             p->count, p->instance_count, p->indirect, p->count_address,
++                             p->max_draws, p->stride, p->index_address));
++        } else if (op == VC::Op::Draw && payload_size >= sizeof(VC::DrawPayload)) {
++            const auto* p = static_cast<const VC::DrawPayload*>(payload);
++            line(fmt::format("Draw count {} inst {} ind {:#x} cnt {:#x} max {} stride {}", p->count,
++                             p->instance_count, p->indirect, p->count_address, p->max_draws,
++                             p->stride));
++        } else {
++            line(op == VC::Op::Draw ? "Draw" : "DrawIndexed");
++        }
+         break;
+     case VC::Op::ReportCounter:
+         if (payload_size >= sizeof(VC::ReportCounterPayload)) {
+@@ -7457,6 +7480,53 @@ bool Recorder::RecordList(std::span<const u64> list, size_t start, size_t& stop,
+                 fmt::format("f{} before op #{}", impl.presents_recorded + 1, op_log_count));
+         }
+         next_record = index + words;
++        // Diagnostics: EDEN_NX2_NVN_SKIP_OPS=<op>[,<op>...] (VC::Op numbers) drops those records.
++        static const std::vector<u16> skip_ops = [] {
++            std::vector<u16> ops;
++            if (const char* list = std::getenv("EDEN_NX2_NVN_SKIP_OPS"); list != nullptr) {
++                for (const char* p = list; *p != '\0';) {
++                    char* end = nullptr;
++                    const unsigned long value = std::strtoul(p, &end, 10);
++                    if (end == p) {
++                        break;
++                    }
++                    ops.push_back(static_cast<u16>(value));
++                    p = *end == ',' ? end + 1 : end;
++                }
++            }
++            return ops;
++        }();
++        // EDEN_NX2_NVN_SKIP_DRAWS=direct|indirect|multi: drops only draws of that kind.
++        static const int skip_draws = [] {
++            const char* v = std::getenv("EDEN_NX2_NVN_SKIP_DRAWS");
++            if (v == nullptr) {
++                return 0;
++            }
++            return std::strcmp(v, "direct") == 0 ? 1 : std::strcmp(v, "indirect") == 0 ? 2
++                   : std::strcmp(v, "multi") == 0 ? 3 : 0;
++        }();
++        bool skip_draw = false;
++        if (skip_draws != 0 && (op == VC::Op::Draw || op == VC::Op::DrawIndexed)) {
++            u64 indirect = 0;
++            u64 count_address = 0;
++            u32 max_draws = 0;
++            if (op == VC::Op::DrawIndexed && payload_size >= sizeof(VC::DrawIndexedPayload)) {
++                const auto* p = static_cast<const VC::DrawIndexedPayload*>(payload);
++                indirect = p->indirect, count_address = p->count_address, max_draws = p->max_draws;
++            } else if (op == VC::Op::Draw && payload_size >= sizeof(VC::DrawPayload)) {
++                const auto* p = static_cast<const VC::DrawPayload*>(payload);
++                indirect = p->indirect, count_address = p->count_address, max_draws = p->max_draws;
++            }
++            const bool multi = indirect != 0 && (count_address != 0 || max_draws > 1);
++            skip_draw = skip_draws == 1 ? indirect == 0
++                        : skip_draws == 2 ? indirect != 0
++                                          : multi;
++        }
++        if (skip_draw || (!skip_ops.empty() &&
++                          std::ranges::find(skip_ops, static_cast<u16>(op)) != skip_ops.end())) {
++            index += words;
++            continue;
++        }
+         if (static_cast<u16>(op) >= static_cast<u16>(VC::Op::SetRenderTargets) &&
+             draw.Handle(header)) {
+             index += words;
+diff --git a/src/video_core/renderer_vulkan/nvn/nvn_impl.h b/src/video_core/renderer_vulkan/nvn/nvn_impl.h
+index 5bf6152cdf..c9ffe7e9d8 100644
+--- a/src/video_core/renderer_vulkan/nvn/nvn_impl.h
++++ b/src/video_core/renderer_vulkan/nvn/nvn_impl.h
+@@ -533,6 +533,38 @@ struct Storage : std::enable_shared_from_this<Storage> {
+     Tegra::Texture::ASTC::Channels standin_class{Tegra::Texture::ASTC::Channels::Rgba};
+ };
+ 
++/// The smart BC format a storage gets. Diagnostics: EDEN_NX2_NVN_SMART_ONLY=2d|array|3d|odd|tiny|big keeps the smart BC formats (BC1/BC4/BC5)
++/// for that kind of storage only and makes the others BC3.
++inline AstcStandin SmartFilterFor(const Storage& s, AstcStandin standin) {
++    static const int only = [] {
++        const char* v = std::getenv("EDEN_NX2_NVN_SMART_ONLY");
++        if (v == nullptr) return 0;
++        const std::string_view k{v};
++        return k == "2d" ? 1 : k == "array" ? 2 : k == "3d" ? 3 : k == "odd" ? 4 : k == "tiny" ? 5 : k == "big" ? 6 : 0;
++    }();
++    if (standin == AstcStandin::Bc3) {
++        return standin;
++    }
++    // A stand-in under one BC block (width or height below 4) stays BC3: as BC1/BC4/BC5 such
++    // textures (DK Bananza's 1x1 ones, entering its first level) made the host GPU fault
++    // (VK_ERROR_DEVICE_LOST) every time, as BC3 they never did. They are a few bytes either way.
++    if (s.extent.width < 4 || s.extent.height < 4) {
++        return AstcStandin::Bc3;
++    }
++    if (only == 0) {
++        return standin;
++    }
++    const bool is3d = s.type == VK_IMAGE_TYPE_3D;
++    const bool odd = (s.extent.width % 4) != 0 || (s.extent.height % 4) != 0;
++    const bool keep = only == 1 ? (!is3d && s.layers == 1)
++                      : only == 2 ? (!is3d && s.layers > 1)
++                      : only == 3 ? is3d
++                      : only == 5 ? (s.extent.width < 4 || s.extent.height < 4)
++                      : only == 6 ? !(s.extent.width < 4 || s.extent.height < 4)
++                                  : odd;
++    return keep ? standin : AstcStandin::Bc3;
++}
++
+ /// What an image view is created for.
+ struct ViewKey {
+     VkFormat format{};
+diff --git a/src/video_core/renderer_vulkan/nvn/nvn_storage.cpp b/src/video_core/renderer_vulkan/nvn/nvn_storage.cpp
+index 14a5992d59..f522918736 100644
+--- a/src/video_core/renderer_vulkan/nvn/nvn_storage.cpp
++++ b/src/video_core/renderer_vulkan/nvn/nvn_storage.cpp
+@@ -690,13 +690,27 @@ void Context::Impl::ChooseSmartStandin(Storage& s) {
+         return;
+     }
+     s.standin_class = channels;
+-    SetStandin(s, SmartStandinFor(channels,
++    SetStandin(s, SmartFilterFor(s, SmartStandinFor(channels,
+                                   VideoCore::Surface::IsPixelFormatSRGB(s.host.pixel_format) ||
+                                       s.standin_srgb_view,
+-                                  smart_bc));
++                                  smart_bc)));
+ }
+ 
+ void Context::Impl::SetStandin(Storage& s, AstcStandin standin) {
++    // Diagnostics: EDEN_NX2_NVN_STANDIN_LOG=1 logs the first 400 smart stand-ins that are not BC3.
++    static const bool standin_log = [] {
++        const char* v = std::getenv("EDEN_NX2_NVN_STANDIN_LOG");
++        return v != nullptr && v[0] == '1';
++    }();
++    if (standin_log && standin != AstcStandin::Bc3 && standin != AstcStandin::Bc7) {
++        static std::atomic<u32> logged{0};
++        if (logged.fetch_add(1) < 400) {
++            LOG_INFO(Render_Vulkan, "[nvn] standin {} {}x{}x{} type {} layers {} levels {} format "
++                     "{:#x} image {} pool {:#x}+{:#x}", AstcStandinName(standin), s.extent.width,
++                     s.extent.height, s.extent.depth, static_cast<int>(s.type), s.layers, s.levels,
++                     s.desc.format, s.image ? "recreated" : "new", s.pool_serial, s.pool_offset);
++        }
++    }
+     s.host = ToBcStandin(s.host, standin);
+     const u32 block_bytes = BcStandinBlockBytes(s.host);
+     u64 bytes = 0;
+@@ -2262,9 +2276,17 @@ bool Context::Impl::TrimResidentImages(const StorageTrimPlan& plan, bool at_pres
+         storage.trim_checked_gen = gen;
+         return false;
+     };
+-    // Keep transient targets reused every frame unless the cache itself needs room.
++    // Keep transient targets reused every frame. Above the cache budget alone they stay too:
++    // games alias one memory range between several targets each frame (MKW), so evicting the
++    // "superseded" one only recreates it next frame and the cache thrashes. Only real device
++    // pressure (plan.pressure) lets the trim take them. EDEN_NX2_NVN_KEEP_HOT=0: old behaviour.
++    static const bool keep_hot_over_budget = [] {
++        const char* v = std::getenv("EDEN_NX2_NVN_KEEP_HOT");
++        return v == nullptr || v[0] != '0';
++    }();
+     const auto kept_recently_used = [&](const Storage& storage) {
+-        return storage_cache_bytes <= budget_target &&
++        return (storage_cache_bytes <= budget_target ||
++                (keep_hot_over_budget && !plan.pressure)) &&
+                presents >= storage.last_used_present &&
+                presents - storage.last_used_present < PRESSURE_KEEP_PRESENTS;
+     };
+diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+index 592788eaee..dbaa4b2b3d 100644
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+@@ -7,6 +7,7 @@
+ // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <cstdlib>
+ #include <algorithm>
+ #include <array>
+ #include <cstring>
+@@ -239,11 +240,17 @@ try
+                                 "Graphics path to Emulated GPU to use them)",
+                                 fmt::join(gaps, "; "));
+                 }
+-                if (Settings::GetCurrentProgramID() == Settings::MarioKartWorldProgramId &&
+-                    !present_manager.UsesPresentThread()) {
++                // Present on the Vulkan presentation worker for every game: presenting on the
++                // replay thread blocked it in vkQueuePresentKHR (Zelda OoT: ~22 % of its time,
++                // ~25 fps in Kokiri Forest). First enabled for Mario Kart World only.
++                // EDEN_NX2_NVN_PRESENT_WORKER=0 keeps the setting's choice.
++                const char* worker = std::getenv("EDEN_NX2_NVN_PRESENT_WORKER");
++                const bool want_worker = worker == nullptr || worker[0] != '0' ||
++                                         Settings::GetCurrentProgramID() ==
++                                             Settings::MarioKartWorldProgramId;
++                if (want_worker && !present_manager.UsesPresentThread()) {
+                     present_manager.EnablePresentThread();
+-                    LOG_INFO(Render_Vulkan,
+-                             "[nvn] Mario Kart World: using the Vulkan presentation worker");
++                    LOG_INFO(Render_Vulkan, "[nvn] using the Vulkan presentation worker");
+                 }
+             } catch (const std::exception& exception) {
+                 nvn_context.reset();
+diff --git a/src/yuzu_cmd/yuzu.cpp b/src/yuzu_cmd/yuzu.cpp
+index 00dc620134..71346b6199 100644
+--- a/src/yuzu_cmd/yuzu.cpp
++++ b/src/yuzu_cmd/yuzu.cpp
+@@ -15,6 +15,7 @@
+ #include <vector>
+ #include <cstdlib>
+ #include <chrono>
++#include <thread>
+ #include <cmath>
+ #include <cstdio>
+ #include <csignal>
+@@ -619,7 +620,119 @@ static bool BuildWarm(Core::System& system, int argc, char** argv) {
+     return result.ok;
+ }
+ 
++// Local addition: like the Qt frontend (yuzu/main.cpp LoadNx2Switches), read the NX2 switches
++// from nx2_switches.txt ("NAME=VALUE" lines, '#' comments) in the user folder (portable: <exe>\user).
++// A variable already set in the real environment wins.
++#ifdef EDEN_PGO_GENERATE
++// Local addition for PGO training builds (-fprofile-generate -DEDEN_PGO_GENERATE): test runs
++// end with a kill, which skips the profile runtime's exit hook, so write the profile every 20 s.
++extern "C" int __llvm_profile_write_file(void);
++static void StartPgoDumper() {
++    std::thread{[] {
++        for (;;) {
++            std::this_thread::sleep_for(std::chrono::seconds(20));
++            __llvm_profile_write_file();
++        }
++    }}.detach();
++}
++#endif
++
++static void LoadNx2SwitchFile() {
++    std::ifstream file{Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir) / "nx2_switches.txt"};
++    std::string line;
++    while (file && std::getline(file, line)) {
++        constexpr const char* blank = " \t\r";
++        line.erase(0, line.find_first_not_of(blank));
++        line.erase(line.find_last_not_of(blank) + 1);
++        const auto eq = line.find('=');
++        if (line.empty() || line[0] == '#' || eq == std::string::npos) {
++            continue;
++        }
++        std::string name = line.substr(0, eq);
++        std::string value = line.substr(eq + 1);
++        name.erase(name.find_last_not_of(blank) + 1);
++        value.erase(0, value.find_first_not_of(blank));
++        if (name.empty() || std::getenv(name.c_str()) != nullptr) {
++            continue;
++        }
++#ifdef _WIN32
++        _putenv_s(name.c_str(), value.c_str());
++#else
++        setenv(name.c_str(), value.c_str(), 1);
++#endif
++    }
++}
++
++#ifdef _WIN32
++// Supervisor: run the emulator as a child process and start it again (at most 3 times) when it
++// exits with code 75, the code a null jump during the game's start-up uses (see
++// arm_dynarmic_64.cpp). The supervisor itself never emulates; it returns the child's exit code.
++// EDEN_NX2_RESTART=0 turns it off.
++static void SuperviseEarlyCrashes() {
++    const char* child = std::getenv("EDEN_NX2_CHILD");
++    const char* off = std::getenv("EDEN_NX2_RESTART");
++    if ((child != nullptr && child[0] == '1') || (off != nullptr && off[0] == '0')) {
++        return;
++    }
++    SetEnvironmentVariableW(L"EDEN_NX2_CHILD", L"1");
++    std::wstring command_line = GetCommandLineW();
++    DWORD exit_code = 1;
++    // The child goes when the supervisor goes (closed by a launcher, killed by a timeout).
++    HANDLE job = CreateJobObjectW(nullptr, nullptr);
++    if (job != nullptr) {
++        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
++        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
++        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
++    }
++    for (int attempt = 0; attempt < 4; ++attempt) {
++        SetEnvironmentVariableW(L"EDEN_NX2_ATTEMPT", std::to_wstring(attempt).c_str());
++        STARTUPINFOW startup{};
++        startup.cb = sizeof(startup);
++        PROCESS_INFORMATION process{};
++        std::vector<wchar_t> buffer(command_line.begin(), command_line.end());
++        buffer.push_back(L'\0');
++        if (!CreateProcessW(nullptr, buffer.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED, nullptr, nullptr,
++                            &startup, &process)) {
++            SetEnvironmentVariableW(L"EDEN_NX2_CHILD", nullptr);
++            return; // run in this process as before
++        }
++        if (job != nullptr) {
++            AssignProcessToJobObject(job, process.hProcess);
++        }
++        ResumeThread(process.hThread);
++        WaitForSingleObject(process.hProcess, INFINITE);
++        GetExitCodeProcess(process.hProcess, &exit_code);
++        CloseHandle(process.hThread);
++        CloseHandle(process.hProcess);
++        if (exit_code != 75) {
++            break;
++        }
++        // Keep the log of the failed start next to the new one.
++        std::error_code ec;
++        const auto log_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir);
++        std::filesystem::copy_file(log_dir / "eden_log.txt",
++                                   log_dir / ("eden_log.restart" + std::to_string(attempt + 1) + ".txt"),
++                                   std::filesystem::copy_options::overwrite_existing, ec);
++    }
++    ExitProcess(exit_code);
++}
++#endif
++
+ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
++#ifdef _WIN32
++    SuperviseEarlyCrashes();
++    // Test of the supervisor: the first child leaves as an early crash would.
++    if (const char* test = std::getenv("EDEN_NX2_RESTART_TEST"); test && test[0] == '1') {
++        const char* attempt = std::getenv("EDEN_NX2_ATTEMPT");
++        if (attempt && attempt[0] == '0') {
++            std::_Exit(75);
++        }
++    }
++#endif
++    LoadNx2SwitchFile();
++#ifdef EDEN_PGO_GENERATE
++    StartPgoDumper();
++#endif
+ #ifdef _WIN32
+     SetUnhandledExceptionFilter(WriteCrashDump);
+ #endif
