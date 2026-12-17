@@ -21,7 +21,15 @@ git apply ludoport.patch
 
 Puis compiler la cible `yuzu-cmd` avec MSYS2 clang64 (Clang 23.1.7), comme la doc d'Eglantine l'indique.
 
-Une partie de ces changements est proposée à Eglantine : https://github.com/Eglantine-Community/Eglantine/pull/1048 (correctifs NVN : perte du GPU sur Donkey Kong Bananza, contention et présentation sur Zelda Ocarina of Time, mémoire vidéo de Mario Kart World ; lecture de `nx2_switches.txt` ; relance automatique après un plantage au démarrage). Le patch contient en plus des outils de diagnostic, éteints par défaut (variables `EDEN_NX2_NVN_SMART_ONLY`, `EDEN_NX2_NVN_LEAK_RESTANDIN`, `EDEN_NX2_NVN_STANDIN_LOG`, `EDEN_NX2_RESTART_TEST`, sauts d'opérations NVN pour la bissection).
+Ce que le patch contient, et où chaque partie est proposée à Eglantine :
+
+- **#1049** (https://github.com/Eglantine-Community/Eglantine/pull/1049) : moins d'attente sur les verrous du recorder NVN (Zelda Ocarina of Time).
+- **#1050** (https://github.com/Eglantine-Community/Eglantine/pull/1050) : `eden-cli` lit `user/nx2_switches.txt` comme l'interface Qt, puis relit les réglages NVN (`Debug::Reload`, comme #1050).
+- **#1052** (https://github.com/Eglantine-Community/Eglantine/pull/1052) : face avant inversée pour l'origine de fenêtre « lower-left » (rendu noir de Kirby).
+- **#1053** (https://github.com/Eglantine-Community/Eglantine/pull/1053) : lecture des `.nup` dont un dossier annonce 0 élément (jeu de base de Kirby).
+- **#880**, deux commits seulement (https://github.com/Eglantine-Community/Eglantine/pull/880) : `pl:u` GetBuiltInFontDataSet (2020), nécessaire au démarrage de Kirby (d9853de0bf), et le bit de retournement vertical de la présentation `nx2:vi2` (b73ad3bb11).
+- Restes de l'ancienne PR #1048 (fermée, découpée) : correctifs NVN pour la perte du GPU sur Donkey Kong Bananza, la présentation sur Zelda et la mémoire vidéo de Mario Kart World ; relance automatique après un plantage au démarrage.
+- Outils de diagnostic, éteints par défaut (variables `EDEN_NX2_NVN_SMART_ONLY`, `EDEN_NX2_NVN_LEAK_RESTANDIN`, `EDEN_NX2_NVN_STANDIN_LOG`, `EDEN_NX2_RESTART_TEST`, sauts d'opérations NVN pour la bissection).
 
 Dépendance modifiée : sirit v1.0.5 (téléchargé par CPM) a reçu un `#include <cstdlib>` dans `src/stream.h` pour compiler avec Clang 23 ; la même correction est dans la PR Eglantine #538.
 

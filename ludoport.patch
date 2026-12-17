@@ -1,3 +1,16 @@
+diff --git a/docs/user/GameFormats.mdx b/docs/user/GameFormats.mdx
+index e9abf61552..4c76ceb15b 100644
+--- a/docs/user/GameFormats.mdx
++++ b/docs/user/GameFormats.mdx
+@@ -78,6 +78,8 @@ A dump that uses `program/<index>/` folders packs with the same commands: the pr
+ 
+ If a package in a NUP records its `exefs/` folder but no RomFS, Eglantine uses the `romfs/` folder next to that `exefs/`, as in `program/<index>/`. Such archives open directly and don't need to be packed again.
+ 
++Some dumps record a folder, often the base game's `romfs/`, with no entries although its entries are stored right after it in the archive and no other folder lists them. Eglantine gives that folder its entries back and writes a warning naming it to the log, so the base game's files are found. The archive is not changed.
++
+ When a Switch 2 Edition requests an add-on from the same application's Switch 1 or Switch 2 title ID, Eglantine can use the matching bundled RomFS from either ID. If both packages are present, it serves the exact ID requested. Existing NUP archives containing the add-on can be opened directly.
+ 
+ NUP metadata is application-facing information, not game content: name, icon, display version and publisher. Metadata is written from the dump when packing and can be edited separately. It does not replace or change the title IDs or the underlying game packages. The name, icon and publisher stay on the base package, so they still appear in the game list when the base has no executable and the game boots from the bundled update.
 diff --git a/src/common/CMakeLists.txt b/src/common/CMakeLists.txt
 index 242a70fdcc..c3003721df 100644
 --- a/src/common/CMakeLists.txt
@@ -58,10 +71,10 @@ index 0000000000..43e982e070
 +#endif
 diff --git a/src/common/srw_shared_mutex.h b/src/common/srw_shared_mutex.h
 new file mode 100644
-index 0000000000..04b6c74787
+index 0000000000..a2cf44d487
 --- /dev/null
 +++ b/src/common/srw_shared_mutex.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,32 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -71,10 +84,7 @@ index 0000000000..04b6c74787
 +
 +namespace Common {
 +
-+/// A reader/writer lock for hot paths. On Windows it is a slim reader/writer lock (SRWLOCK):
-+/// shared acquisitions do not serialise on an inner mutex as libc++'s std::shared_mutex does (a
-+/// mutex plus condition variables), which made concurrent readers on every emulated core wait on
-+/// each other. Elsewhere it is std::shared_mutex. Works with std::unique_lock and std::shared_lock.
++/// Reader/writer lock: an SRWLOCK on Windows, std::shared_mutex elsewhere.
 +#ifdef _WIN32
 +class SharedMutex {
 +public:
@@ -156,6 +166,264 @@ index 591606b7a2..f178136497 100644
          break;
      // Paranoia mode for debugging optimizations
      case Settings::CpuAccuracy::Paranoid:
+diff --git a/src/core/file_sys/nup_container.cpp b/src/core/file_sys/nup_container.cpp
+index b2c8f73ca8..e630ed2525 100644
+--- a/src/core/file_sys/nup_container.cpp
++++ b/src/core/file_sys/nup_container.cpp
+@@ -10,10 +10,12 @@
+ #include <chrono>
+ #include <cstddef>
+ #include <cstring>
++#include <functional>
+ #include <list>
+ #include <map>
+ #include <random>
+ #include <ranges>
++#include <set>
+ #include <span>
+ #include <string_view>
+ #include <unordered_map>
+@@ -681,6 +683,7 @@ bool NupContainer::Parse() {
+         }
+     }
+ 
++    AdoptUncoveredChildren();
+     if (!ValidateDirTree()) {
+         status = Loader::ResultStatus::ErrorNUPBadFormat;
+         return false;
+@@ -696,6 +699,49 @@ bool NupContainer::Parse() {
+     return true;
+ }
+ 
++void NupContainer::AdoptUncoveredChildren() {
++    // Every child slot belongs to exactly one directory. A slot no directory lists can only be the
++    // content of a directory whose count was written as 0: some Switch 2 Edition dumps record the
++    // base romfs folder with child_count 0 while its top-level entries sit at its first_child.
++    std::vector<bool> covered(children.size(), false);
++    for (const DirNode& dir : dirs) {
++        std::fill_n(covered.begin() + dir.first_child, dir.child_count, true);
++    }
++    if (std::ranges::all_of(covered, std::identity{})) {
++        return;
++    }
++    // Empty directories whose first_child is an unlisted slot; a slot claimed by two is ambiguous.
++    std::map<u32, u32> claims;
++    std::set<u32> ambiguous;
++    for (u32 index = 0; index < dirs.size(); ++index) {
++        const DirNode& dir = dirs[index];
++        if (dir.child_count != 0 || dir.first_child >= children.size() ||
++            covered[dir.first_child]) {
++            continue;
++        }
++        if (!claims.emplace(dir.first_child, index).second) {
++            ambiguous.insert(dir.first_child);
++        }
++    }
++    for (const auto& [first, index] : claims) {
++        if (ambiguous.contains(first)) {
++            LOG_WARNING(Loader, "NUP: unlisted children at slot {} are claimed by several directories",
++                        first);
++            continue;
++        }
++        u32 count = 0;
++        while (first + count < children.size() && !covered[first + count] &&
++               (count == 0 || !claims.contains(first + count))) {
++            ++count;
++        }
++        dirs[index].child_count = count;
++        std::fill_n(covered.begin() + first, count, true);
++        LOG_WARNING(Loader, "NUP: directory '{}' lists 0 children; adopted the {} unlisted entries "
++                            "at its first child",
++                    dirs[index].name, count);
++    }
++}
++
+ bool NupContainer::ValidateDirTree() const {
+     enum : u8 { Unvisited, InProgress, Done };
+     struct Frame {
+diff --git a/src/core/file_sys/nup_container.h b/src/core/file_sys/nup_container.h
+index 69422fd472..e24aaaef2a 100644
+--- a/src/core/file_sys/nup_container.h
++++ b/src/core/file_sys/nup_container.h
+@@ -240,6 +240,9 @@ private:
+ 
+     bool Parse();
+     bool ParseMeta(PackageInfo& package);
++    /// Gives an empty directory the child slots that follow its first_child when no directory
++    /// lists them (a packer that wrote the slots but a child count of 0).
++    void AdoptUncoveredChildren();
+     bool ValidateDirTree() const;
+     /// Gives a program package without a RomFS record the romfs folder beside its ExeFS.
+     void ResolveSiblingRomFS();
+diff --git a/src/core/hle/service/ns/platform_service_manager.cpp b/src/core/hle/service/ns/platform_service_manager.cpp
+index 4d62788802..1849058828 100644
+--- a/src/core/hle/service/ns/platform_service_manager.cpp
++++ b/src/core/hle/service/ns/platform_service_manager.cpp
+@@ -211,6 +211,7 @@ IPlatformServiceManager::IPlatformServiceManager(Core::System& system_, const ch
+         {2100, &IPlatformServiceManager::RequestLoadNxFont, "RequestLoadNxFont"},
+         {2000, &IPlatformServiceManager::GetBuiltInFontSharedMemory, "GetBuiltInFontSharedMemory (Switch 2)"},
+         {2010, &IPlatformServiceManager::GetBuiltInFontData, "GetBuiltInFontData (Switch 2)"},
++        {2020, &IPlatformServiceManager::GetBuiltInFontDataSet, "GetBuiltInFontDataSet (Switch 2)"},
+     };
+     // clang-format on
+     RegisterHandlers(functions);
+@@ -367,6 +368,36 @@ void IPlatformServiceManager::GetBuiltInFontSharedMemory(HLERequestContext& ctx)
+     rb.PushCopyObjects(ctx, *impl->builtin_font_memory);
+ }
+ 
++// The SDK accepts up to six u8 font types and a writable array of 12-byte descriptors.
++// Reply layout: bool available at offset 0, u32 descriptor count at offset 4.
++void IPlatformServiceManager::GetBuiltInFontDataSet(HLERequestContext& ctx) {
++    struct Descriptor {
++        u32_le flags;
++        u32_le offset;
++        u32_le size;
++    };
++    static_assert(sizeof(Descriptor) == 12);
++    const auto types = ctx.ReadBuffer();
++    const auto capacity = std::min<std::size_t>(6, ctx.GetWriteBufferSize() / sizeof(Descriptor));
++    const auto& regions = impl->builtin_font_regions;
++    std::vector<Descriptor> descriptors;
++    for (const auto type : types) {
++        if (descriptors.size() == capacity) {
++            break;
++        }
++        if (type < regions.size() && regions[type].size != 0) {
++            descriptors.push_back({0, regions[type].offset, regions[type].size});
++        }
++    }
++    ctx.WriteBuffer(descriptors);
++    LOG_INFO(Service_NS, "Built-in font set: {} requested, {} available", types.size(),
++             descriptors.size());
++    IPC::ResponseBuilder rb{ctx, 4};
++    rb.Push(ResultSuccess);
++    rb.Push<u32>(descriptors.empty() ? 0 : 1);
++    rb.Push<u32>(static_cast<u32>(descriptors.size()));
++}
++
+ // nn::pl::GetBuiltInFontData(BuiltInFontDataOunce*, BuiltInFontTypeOunce, bool): returns a 16-byte
+ // bool that says whether the font exists and a 16-byte descriptor (u8 flags, u8 flag bit, u16,
+ // u32 offset into the font shared memory, u32 size, u32). The client expects plain TrueType/OpenType
+diff --git a/src/core/hle/service/ns/platform_service_manager.h b/src/core/hle/service/ns/platform_service_manager.h
+index 92b5814636..daa18d0333 100644
+--- a/src/core/hle/service/ns/platform_service_manager.h
++++ b/src/core/hle/service/ns/platform_service_manager.h
+@@ -79,6 +79,7 @@ private:
+     void RequestLoadNxFont(HLERequestContext& ctx);
+     void GetBuiltInFontSharedMemory(HLERequestContext& ctx);
+     void GetBuiltInFontData(HLERequestContext& ctx);
++    void GetBuiltInFontDataSet(HLERequestContext& ctx);
+ 
+     struct Impl;
+     std::unique_ptr<Impl> impl;
+diff --git a/src/core/hle/service/nx2_gsv.h b/src/core/hle/service/nx2_gsv.h
+index 846b6efa1a..53ac8d205f 100644
+--- a/src/core/hle/service/nx2_gsv.h
++++ b/src/core/hle/service/nx2_gsv.h
+@@ -1983,7 +1983,7 @@ private:
+                          wake, waited_ms, front_busy, back_busy);
+             });
+         }
+-        Composite(w[5], ~w[22], w[24], w[7]);
++        Composite(w[5], ~w[22], w[24], w[7], w[8]);
+         const auto composited = std::chrono::steady_clock::now();
+         const auto release = PresentQueue() ? QueueRelease(w[12]) : std::array<u32, 4>{};
+         if (PresentQueue()) {
+@@ -2462,8 +2462,8 @@ private:
+     // (syncpoint, value) to wait for (layout from changes.patch). The image is a block-linear
+     // RGBA8 surface in the console's native GOB layout at GPU address == CPU address.
+     // shown_size: the present's word 7, ((height - 1) << 16) | (width - 1) of the area the game drew
+-    // into from the image's top-left corner (0 when it gives none).
+-    void Composite(u32 image_id, u32 fence_id, u32 fence_value, u32 shown_size) {
++    // into from the image's top-left corner (0 when it gives none). flags: word 8.
++    void Composite(u32 image_id, u32 fence_id, u32 fence_value, u32 shown_size, u32 flags) {
+         u64 address{};
+         Nx2ImageLayout layout{};
+         u32 image_format{};
+@@ -2543,7 +2543,9 @@ private:
+             // Preference word 6: 1 = RGBA8, 4 = RGB10A2.
+             .pixel_format = image_format == 4 ? android::PixelFormat::Rgba1010102
+                                               : android::PixelFormat::Rgba8888,
+-            .transform_flags = android::BufferTransformFlags::Unset,
++            // Present flag bit 18 requests vertical inversion (Kirby's Switch 2 Edition program).
++            .transform_flags = (flags & (1U << 18)) != 0 ? android::BufferTransformFlags::FlipV
++                                                         : android::BufferTransformFlags::Unset,
+             .crop_rect = {0, 0, static_cast<int>(crop_width), static_cast<int>(crop_height)},
+             .blending = Tegra::BlendMode::Opaque,
+             .native_tiling = true,
+diff --git a/src/tests/core/nup_writer.cpp b/src/tests/core/nup_writer.cpp
+index ed53318069..b28341c09b 100644
+--- a/src/tests/core/nup_writer.cpp
++++ b/src/tests/core/nup_writer.cpp
+@@ -404,6 +404,31 @@ TEST_CASE("NUP rejects a directory that contains its own ancestor", "[nup]") {
+             }) == Loader::ResultStatus::ErrorNUPBadFormat);
+ }
+ 
++TEST_CASE("NUP adopts the unlisted children of a directory recorded as empty", "[nup]") {
++    TempDir t;
++    const auto root = t.path / "Game";
++    MakeDump(root);
++    const auto archive = t.path / "Game.nup";
++    REQUIRE(FileSys::Nup::PackDump(root, archive) == FileSys::Nup::PackResult::Success);
++
++    // A dump seen in the wild: the base romfs folder keeps its first_child but says 0 children,
++    // so no directory lists its entries.
++    std::string nup = ReadAll(archive);
++    const u64 toc = Le(nup, 0x08, 8);
++    const u64 dirs = toc + 0x30 + Le(nup, toc + 0x04, 4) * 0x40;
++    const u64 romfs_record = dirs + Le(nup, toc + 0x30 + 0x10, 4) * 0x18;
++    const u64 listed = Le(nup, romfs_record + 0x0C, 4);
++    REQUIRE(listed > 0);
++    SetLe(nup, romfs_record + 0x0C, 0, 4);
++    const auto hash = Sha256(std::string_view{nup}.substr(toc, Le(nup, 0x10, 8)));
++    std::copy(hash.begin(), hash.end(), nup.begin() + 0x18);
++
++    NupContainer container{std::make_shared<FileSys::VectorVfsFile>(
++        std::vector<u8>(nup.begin(), nup.end()), "Game.nup")};
++    REQUIRE(container.GetStatus() == Loader::ResultStatus::Success);
++    REQUIRE(PackedTree(container.GetRomFSDir(0)) == SourceTree(root / "Base/RomFS"));
++}
++
+ TEST_CASE("NUP marks updates standalone when the dump has no base", "[nup]") {
+     TempDir t;
+     const auto root = t.path / "Game";
+diff --git a/src/tests/nvn/draw.cpp b/src/tests/nvn/draw.cpp
+index 4be082eb59..4545a16dd5 100644
+--- a/src/tests/nvn/draw.cpp
++++ b/src/tests/nvn/draw.cpp
+@@ -665,10 +665,29 @@ TEST_CASE("NVN draw: viewport and winding rules of the window origin", "[nvn]")
+     CHECK(inverted.y == 100.0f);
+     CHECK(inverted.height == 300.0f);
+ 
+-    // The NVN winding is the Vulkan one.
+-    CHECK(VulkanFrontFaceCcw(true));
+-    CHECK_FALSE(VulkanFrontFaceCcw(false));
++    // A negative height (UPPER_LEFT) keeps the NVN winding; a positive one (LOWER_LEFT) mirrors
++    // the triangles, so the Vulkan front face is the other one.
++    CHECK(VulkanFrontFaceCcw(true, false));
++    CHECK_FALSE(VulkanFrontFaceCcw(false, false));
+     CHECK_FALSE(VulkanFrontFaceCcw(true, true));
++    CHECK(VulkanFrontFaceCcw(false, true));
++    for (const bool lower_left : {false, true}) {
++        const bool positive_height = ToVulkanViewport(full, lower_left).height > 0.0f;
++        CHECK(positive_height == lower_left);
++        // Counter-clockwise in clip space (+y up) is a front face for NVN_FRONT_FACE_CCW. Clip
++        // +y lands on the last row for a positive height and on the first for a negative one.
++        const float sign = positive_height ? 1.0f : -1.0f;
++        const float fb[3][2]{{0.0f, -sign}, {1.0f, -sign}, {0.0f, sign}}; // clip (0,-1),(1,-1),(0,1)
++        float area = 0.0f;
++        for (int i = 0; i < 3; ++i) {
++            const int j = (i + 1) % 3;
++            area += fb[i][0] * fb[j][1] - fb[j][0] * fb[i][1];
++        }
++        area *= -0.5f; // Vulkan's framebuffer area: positive is counter-clockwise
++        CHECK((area > 0.0f) == VulkanFrontFaceCcw(true, positive_height));
++    }
++    // The experiment knob inverts it.
++    CHECK_FALSE(VulkanFrontFaceCcw(true, false, true));
+ }
+ 
+ TEST_CASE("NVN draw: block views of compressed textures alias one level in blocks", "[nvn]") {
 diff --git a/src/video_core/nvn/recorder.cpp b/src/video_core/nvn/recorder.cpp
 index cfe1723221..8642b42ab8 100644
 --- a/src/video_core/nvn/recorder.cpp
@@ -219,44 +487,49 @@ index cfe1723221..8642b42ab8 100644
          it != buffer_span_chunks.end()) {
          for (const BufferSpan& span : it->second) {
 diff --git a/src/video_core/nvn/recorder_impl.h b/src/video_core/nvn/recorder_impl.h
-index 4290185d01..90e1e3e796 100644
+index 4290185d01..d7cb6229e5 100644
 --- a/src/video_core/nvn/recorder_impl.h
 +++ b/src/video_core/nvn/recorder_impl.h
-@@ -21,6 +21,7 @@
- #include <unordered_map>
- #include <vector>
- 
-+#include "common/srw_shared_mutex.h"
+@@ -24,6 +24,7 @@
  #include "common/boot_counter.h"
  #include "common/container/unordered_map.h"
  #include "common/logging.h"
++#include "common/srw_shared_mutex.h"
+ #include "video_core/nvn/guest_layouts.h"
+ #include "video_core/nvn/recorder.h"
+ #include "video_core/nvn/shader/nvn_driver_layout.h"
 @@ -114,6 +115,8 @@ public:
      }
  
      T* Allocate() {
-+        // Construct outside the slab mutex: guest cores make and drop objects concurrently.
-+        std::unique_ptr<T> fresh{new T};
++        // Allocated before taking the slab mutex.
++        T* const object = new T;
          std::lock_guard lock{mutex};
          u32 index;
          if (!free_slots.empty()) {
-@@ -133,7 +136,7 @@ public:
+@@ -125,6 +128,7 @@ public:
+         const u32 chunk_index = index / CHUNK_SLOTS;
+         if (chunk_index >= MAX_CHUNKS) {
+             --next_index;
++            delete object;
+             return nullptr;
+         }
+         Chunk* chunk = chunks[chunk_index].load();
+@@ -133,7 +137,6 @@ public:
              chunks[chunk_index].store(chunk, std::memory_order_release);
          }
          Slot& slot = chunk->slots[index % CHUNK_SLOTS];
 -        T* object = new T;
-+        T* object = fresh.release();
          object->serial = MakeSerial(kind, slot.generation.load(), index);
          slot.object.store(object, std::memory_order_release);
          return object;
-@@ -172,8 +175,22 @@ public:
+@@ -172,8 +175,20 @@ public:
      }
  
      void Free(u64 serial) {
 -        std::lock_guard lifetime{live_locks[serial % live_locks.size()]};
 -        std::lock_guard lock{mutex};
-+        // The oldest graveyard half is deleted after the locks are released: deleting thousands
-+        // of objects under the slab mutex stalled every core making or dropping one (Zelda OoT
-+        // drops thousands of buffers per frame).
++        // Expired objects are deleted after the locks are released.
 +        std::vector<T*> expired;
 +        {
 +            std::lock_guard lifetime{live_locks[serial % live_locks.size()]};
@@ -273,7 +546,7 @@ index 4290185d01..90e1e3e796 100644
          const u32 index = static_cast<u32>(serial);
          const u32 chunk_index = index / CHUNK_SLOTS;
          if (SerialKind(serial) != kind || chunk_index >= MAX_CHUNKS) {
-@@ -201,15 +218,12 @@ public:
+@@ -201,15 +216,12 @@ public:
          graveyard.push_back(object);
          if (graveyard.size() > GRAVEYARD_LIMIT) {
              const size_t half = graveyard.size() / 2;
@@ -290,14 +563,12 @@ index 4290185d01..90e1e3e796 100644
      static constexpr u32 CHUNK_SLOTS = 1024;
      static constexpr u32 MAX_CHUNKS = 4096;
  
-@@ -534,7 +548,13 @@ struct Recorder::Impl {
+@@ -534,7 +546,11 @@ struct Recorder::Impl {
      };
      static constexpr u64 BUFFER_SPAN_CHUNK_SHIFT = 20; // 1 MiB buckets
      static constexpr u64 BUFFER_SPAN_LARGE_LIMIT = u64{16} << 20;
 -    std::shared_mutex buffer_spans_mutex;
-+    // Small buffers go in 4 KiB buckets: games that make and drop thousands of small buffers in
-+    // the same MiB each frame (Zelda OoT) kept 1 MiB buckets thousands long, and every
-+    // finalize scanned one under the exclusive lock while the other guest cores waited.
++    // Buffers up to 4 KiB are indexed in 4 KiB buckets so finalize scans short lists.
 +    static constexpr u64 BUFFER_SPAN_FINE_SHIFT = 12;
 +    static constexpr u64 BUFFER_SPAN_FINE_LIMIT = u64{4} << 10;
 +    Common::SharedMutex buffer_spans_mutex;
@@ -306,7 +577,7 @@ index 4290185d01..90e1e3e796 100644
      std::vector<BufferSpan> buffer_spans_large;
      /// Bytes from `address` to the end of the largest live buffer object that holds it, saturated
 diff --git a/src/video_core/nvn/sink_gate.h b/src/video_core/nvn/sink_gate.h
-index 30fda8c3f5..86c279c2dd 100644
+index 30fda8c3f5..f7fda2e750 100644
 --- a/src/video_core/nvn/sink_gate.h
 +++ b/src/video_core/nvn/sink_gate.h
 @@ -5,6 +5,7 @@
@@ -322,10 +593,37 @@ index 30fda8c3f5..86c279c2dd 100644
  
  private:
 -    mutable std::shared_mutex mutex;
-+    mutable Common::SharedMutex mutex; // read on every core for each sink call
++    mutable Common::SharedMutex mutex;
      Sink* target;
  };
  
+diff --git a/src/video_core/renderer_vulkan/nvn/DESIGN.md b/src/video_core/renderer_vulkan/nvn/DESIGN.md
+index 8d0c0e4900..aaafc140da 100644
+--- a/src/video_core/renderer_vulkan/nvn/DESIGN.md
++++ b/src/video_core/renderer_vulkan/nvn/DESIGN.md
+@@ -1886,8 +1886,8 @@ graphics pipeline create info), `nvn_pipeline_disk.*` (file format), `nvn_pipeli
+   `COLOR_ATTACHMENT_OPTIMAL` / `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`; the color reference array is
+   indexed by slot (unused = `VK_ATTACHMENT_UNUSED`).
+ - Dynamic state: viewport, scissor, line width, depth bias, blend constants, stencil compare/write
+-  mask and reference. Front face is the NVN value, inverted for an upper-left window origin (the
+-  replay uses a negative-height viewport for a lower-left origin).
++  mask and reference. Front face is the NVN value, inverted for a lower-left window origin: its
++  viewport has a positive height, which mirrors the clip-space winding (`nvn_viewport.h`).
+ - Failures: a stage that cannot be lowered/translated/emitted fails the request (null), is
+   remembered by hash and logged once (`[nvn] shader rejected: ...`); every unsupported state is a
+   `CollectRows` row and logged once.
+@@ -2290,7 +2290,10 @@ texture/buffer a draw bound, by reason.
+   alpha-tested props (1.7% of the pixels, not ulp-level).
+ - **Window origin.** Both modes center the viewport at `y + height / 2` and use the scissor's Y
+   coordinate directly. LOWER_LEFT uses a positive viewport height and UPPER_LEFT uses a negative
+-  one (`nvn_viewport.h`).
++  one (`nvn_viewport.h`). NVN decides the winding in clip space; with the positive height of
++  LOWER_LEFT the Vulkan front face is inverted. Without it, every back-face culled draw of a
++  LOWER_LEFT game (the NVN default, e.g. Kirby and the Forgotten Land Switch 2 Edition) kept
++  only its back faces: its full-screen lighting and post-processing quads were all culled.
+ - **Handles of the wrong dimensionality.** DK binds 1x1 / 4x4 2D placeholder textures to slots a
+   shader samples as 3D / cube / cube array; they stay a counted dummy fallback (3 draws per frame in
+   the cave, DK's head light). Handle words read from a uniform buffer are rebased with the bound
 diff --git a/src/video_core/renderer_vulkan/nvn/nvn_draw.cpp b/src/video_core/renderer_vulkan/nvn/nvn_draw.cpp
 index 4d17f5510c..4a7728aa23 100644
 --- a/src/video_core/renderer_vulkan/nvn/nvn_draw.cpp
@@ -549,6 +847,20 @@ index 5bf6152cdf..c9ffe7e9d8 100644
  /// What an image view is created for.
  struct ViewKey {
      VkFormat format{};
+diff --git a/src/video_core/renderer_vulkan/nvn/nvn_pipeline_state.cpp b/src/video_core/renderer_vulkan/nvn/nvn_pipeline_state.cpp
+index 87514f7269..13faacc0d8 100644
+--- a/src/video_core/renderer_vulkan/nvn/nvn_pipeline_state.cpp
++++ b/src/video_core/renderer_vulkan/nvn/nvn_pipeline_state.cpp
+@@ -609,7 +609,8 @@ DynamicFixedState MakeDynamicFixedState(const GraphicsFixedState& state) {
+         break;
+     }
+     const bool nvn_ccw = VCN::PolygonState::FrontFace(state.polygon) != 0;
+-    out.front_face = VulkanFrontFaceCcw(nvn_ccw, Debug::Get().face == 1)
++    const bool positive_height = (state.window_origin == 0) != Debug::Get().flip_viewport;
++    out.front_face = VulkanFrontFaceCcw(nvn_ccw, positive_height, Debug::Get().face == 1)
+                          ? VK_FRONT_FACE_COUNTER_CLOCKWISE
+                          : VK_FRONT_FACE_CLOCKWISE;
+     switch (VCN::PolygonState::CullFace(state.polygon)) {
 diff --git a/src/video_core/renderer_vulkan/nvn/nvn_storage.cpp b/src/video_core/renderer_vulkan/nvn/nvn_storage.cpp
 index 14a5992d59..f522918736 100644
 --- a/src/video_core/renderer_vulkan/nvn/nvn_storage.cpp
@@ -603,6 +915,26 @@ index 14a5992d59..f522918736 100644
                 presents >= storage.last_used_present &&
                 presents - storage.last_used_present < PRESSURE_KEEP_PRESENTS;
      };
+diff --git a/src/video_core/renderer_vulkan/nvn/nvn_viewport.h b/src/video_core/renderer_vulkan/nvn/nvn_viewport.h
+index 8db8b516bb..78fe3e06ef 100644
+--- a/src/video_core/renderer_vulkan/nvn/nvn_viewport.h
++++ b/src/video_core/renderer_vulkan/nvn/nvn_viewport.h
+@@ -26,9 +26,13 @@ struct ViewportRect {
+ }
+ 
+ /// Vulkan `frontFace == COUNTER_CLOCKWISE` for the NVN front face (non-zero: counter-clockwise).
++/// NVN decides the winding in clip space (+y up). Vulkan decides it in framebuffer space (+y down),
++/// so a viewport with a positive height (`ToVulkanViewport` for LOWER_LEFT) mirrors every triangle
++/// and the front face is inverted; a negative height keeps the NVN winding.
+ /// `invert` is the experiment knob EDEN_NX2_NVN_FACE=1.
+-[[nodiscard]] constexpr bool VulkanFrontFaceCcw(bool nvn_ccw, bool invert = false) {
+-    return nvn_ccw != invert;
++[[nodiscard]] constexpr bool VulkanFrontFaceCcw(bool nvn_ccw, bool positive_height,
++                                                bool invert = false) {
++    return (nvn_ccw != positive_height) != invert;
+ }
+ 
+ } // namespace Vulkan::Nvn
 diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
 index 592788eaee..dbaa4b2b3d 100644
 --- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
@@ -638,7 +970,7 @@ index 592788eaee..dbaa4b2b3d 100644
              } catch (const std::exception& exception) {
                  nvn_context.reset();
 diff --git a/src/yuzu_cmd/yuzu.cpp b/src/yuzu_cmd/yuzu.cpp
-index 00dc620134..71346b6199 100644
+index 00dc620134..f8b75c02ad 100644
 --- a/src/yuzu_cmd/yuzu.cpp
 +++ b/src/yuzu_cmd/yuzu.cpp
 @@ -15,6 +15,7 @@
@@ -649,7 +981,15 @@ index 00dc620134..71346b6199 100644
  #include <cmath>
  #include <cstdio>
  #include <csignal>
-@@ -619,7 +620,119 @@ static bool BuildWarm(Core::System& system, int argc, char** argv) {
+@@ -66,6 +67,7 @@
+ #include "video_core/rasterizer_interface.h"
+ #include "video_core/renderer_base.h"
+ #include "video_core/shader_warm/shader_warm_builder.h"
++#include "video_core/renderer_vulkan/nvn/nvn_debug.h"
+ #include "yuzu_cmd/emu_window/emu_window_sdl3.h"
+ #ifdef HAS_OPENGL
+ #include "yuzu_cmd/emu_window/emu_window_sdl3_gl.h"
+@@ -619,7 +621,121 @@ static bool BuildWarm(Core::System& system, int argc, char** argv) {
      return result.ok;
  }
  
@@ -763,6 +1103,8 @@ index 00dc620134..71346b6199 100644
 +    }
 +#endif
 +    LoadNx2SwitchFile();
++    // As in #1050: re-read the NVN switches now that the file may have set some.
++    Vulkan::Nvn::Debug::Reload();
 +#ifdef EDEN_PGO_GENERATE
 +    StartPgoDumper();
 +#endif
