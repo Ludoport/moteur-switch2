@@ -6,11 +6,11 @@
 
 - Dépôt : https://github.com/Eglantine-Community/Eglantine
 - Branche : `nx2-experimental`
-- Commit de base : `031d4b2bea` (nx2-experimental au 20 décembre 2026). La branche en est à `3ca613ca78`, qui n'ajoute qu'une page de documentation et un outil de mesure, sans code du moteur.
+- Commit de base : `031d4b2bea` (nx2-experimental au 20 décembre 2026). La branche a avancé depuis : ses changements plus récents ne sont pas dans cet exe.
 
 ## Nos changements
 
-`ludoport.patch` (dans ce dossier) contient **tous** les changements par rapport à ce commit, tels que compilés dans cet exe. Appliqué sur `031d4b2bea`, il redonne exactement l'arbre de notre commit `cca45e5eae` (vérifié). Pour reconstruire :
+`ludoport.patch` (dans ce dossier) contient **tous** les changements par rapport à ce commit, tels que compilés dans cet exe. Appliqué sur `031d4b2bea`, il redonne exactement l'arbre de notre commit `2e58ab38c5` (vérifié). Pour reconstruire :
 
 ```
 git clone https://github.com/Eglantine-Community/Eglantine
@@ -41,8 +41,12 @@ Nos correctifs, pas encore proposés à Eglantine :
 - petites plages des réserves morcelées gardées en mémoire vidéo (vitesse d'Air Riders) ;
 - longues attentes du jeu prolongées tant que la carte graphique avance (perte du GPU) ;
 - cache du pilote NVIDIA lu avant le premier pipeline (programmes refaits à chaque lancement) ;
-- **nouveau** : sous Windows, les écritures du jeu attendent pendant que le pilote prépare une zone de mémoire pour la carte graphique (arrêts de Mario Tennis au chargement, environ 1 lancement sur 20) ;
-- **nouveau** : une zone de mémoire n'est traitée comme d'un seul bloc que si toutes ses pages se suivent (menu noir ou bruité de Pokopia, environ 1 lancement sur 20).
+- sous Windows, les écritures du jeu attendent pendant que le pilote prépare une zone de mémoire pour la carte graphique (arrêts de Mario Tennis au chargement, environ 1 lancement sur 20) ;
+- une zone de mémoire n'est traitée comme d'un seul bloc que si toutes ses pages se suivent (menu noir ou bruité de Pokopia, environ 1 lancement sur 20).
+
+- **nouveau** : si le fichier temporaire d'un gros fichier compressé du `.nup` ne peut pas être écrit (disque plein), le moteur le garde en mémoire au lieu de rendre des lectures vides (arrêt de Mario Tennis et plantage de Metroid quand le disque était plein) ;
+- **nouveau** : fenêtre aux couleurs du lanceur. Si `POKEPC_TITRE` est défini, le titre de la fenêtre est exactement sa valeur. Si `POKEPC_ICONE` donne un PNG, il sert d'icône de fenêtre. Avec `POKEPC_TITRE` seul, la fenêtre n'a pas l'icône Eglantine. L'exe porte l'icône de Ludoport (`dist/ludoport.ico`) ;
+- un test du cache des pipelines compare les dates de fichiers en booléens, pour compiler avec la libc++ de Clang 23.
 
 Dépendance modifiée : sirit v1.0.5 (téléchargé par CPM) a reçu un `#include <cstdlib>` dans `src/stream.h` pour compiler avec Clang 23 ; la même correction est dans la PR Eglantine #538.
 
