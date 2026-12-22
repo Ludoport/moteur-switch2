@@ -6,11 +6,11 @@
 
 - Dépôt : https://github.com/Eglantine-Community/Eglantine
 - Branche : `nx2-experimental`
-- Commit de base : `031d4b2bea` (nx2-experimental au 20 décembre 2026). La branche a avancé depuis : ses changements plus récents ne sont pas dans cet exe.
+- Commit de base : `031d4b2bea` (nx2-experimental au 20 décembre 2026). La branche a avancé depuis (au moins 28 commits, jusqu'à `782e4b1dc6`) ; ces changements ne sont pas dans cet exe.
 
 ## Nos changements
 
-`ludoport.patch` (dans ce dossier) contient **tous** les changements par rapport à ce commit, tels que compilés dans cet exe. Appliqué sur `031d4b2bea`, il redonne exactement l'arbre de notre commit `2e58ab38c5` (vérifié). Pour reconstruire :
+`ludoport.patch` (dans ce dossier) contient **tous** les changements par rapport à ce commit, tels que compilés dans cet exe. Appliqué sur `031d4b2bea`, il redonne exactement l'arbre de notre commit `6beeb67e1d` (vérifié). Pour reconstruire :
 
 ```
 git clone https://github.com/Eglantine-Community/Eglantine
@@ -26,7 +26,7 @@ Ce que le patch contient :
 PR ouvertes chez Eglantine, reprises ici :
 
 - **#1050** (https://github.com/Eglantine-Community/Eglantine/pull/1050) : `eden-cli` lit `user/nx2_switches.txt` comme l'interface Qt.
-- **#1052** (https://github.com/Eglantine-Community/Eglantine/pull/1052) : face avant inversée pour l'origine de fenêtre « lower-left » (rendu noir de Kirby), et origine lue une fois par dessin.
+- **#1052** (https://github.com/Eglantine-Community/Eglantine/pull/1052, fusionnée depuis par Eglantine) : face avant inversée pour l'origine de fenêtre « lower-left » (rendu noir de Kirby), et origine lue une fois par dessin.
 - **#1053** (https://github.com/Eglantine-Community/Eglantine/pull/1053), dernière version : lecture des `.nup` dont un dossier annonce 0 élément ; seuls les éléments qu'aucun autre dossier ne liste lui sont rattachés.
 - **#1202** (https://github.com/Eglantine-Community/Eglantine/pull/1202, d'un autre auteur) : « nvn: render Lies of P » ; notre correctif des particules en dépend.
 
@@ -46,6 +46,7 @@ Nos correctifs, pas encore proposés à Eglantine :
 
 - **nouveau** : si le fichier temporaire d'un gros fichier compressé du `.nup` ne peut pas être écrit (disque plein), le moteur le garde en mémoire au lieu de rendre des lectures vides (arrêt de Mario Tennis et plantage de Metroid quand le disque était plein) ;
 - **nouveau** : fenêtre aux couleurs du lanceur. Si `POKEPC_TITRE` est défini, le titre de la fenêtre est exactement sa valeur. Si `POKEPC_ICONE` donne un PNG, il sert d'icône de fenêtre. Avec `POKEPC_TITRE` seul, la fenêtre n'a pas l'icône Eglantine. L'exe porte l'icône de Ludoport (`dist/ludoport.ico`) ;
+- **nouveau** : `eden-cli --list-controllers` écrit une ligne `CONTROLLER {json}` par manette branchée (nom, appareil, touches par défaut de chaque bouton, stick et capteur), pour que le lanceur règle les joueurs 1 à 8 ;
 - un test du cache des pipelines compare les dates de fichiers en booléens, pour compiler avec la libc++ de Clang 23.
 
 Dépendance modifiée : sirit v1.0.5 (téléchargé par CPM) a reçu un `#include <cstdlib>` dans `src/stream.h` pour compiler avec Clang 23 ; la même correction est dans la PR Eglantine #538.
