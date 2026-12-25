@@ -1061,14 +1061,14 @@ index fa9462eafb..89875aa3de 100644
  `1111 0000 1111 1---`
  
 diff --git a/docs/user/CommandLine.mdx b/docs/user/CommandLine.mdx
-index 4fdc60f2c1..ac95dcac96 100644
+index 4fdc60f2c1..8429d578c7 100644
 --- a/docs/user/CommandLine.mdx
 +++ b/docs/user/CommandLine.mdx
 @@ -27,6 +27,7 @@ Options are:
  | `--mcp-port` | `<port>` | Set the MCP server port; implies `--mcp`. The default port is `6544`. |
  | `--mcp-address` | `<address>` | Set the MCP server's listening address; implies `--mcp`. The default is `127.0.0.1`, which accepts only programs on this computer. `0.0.0.0` accepts other computers and requires a saved MCP token. |
  | `--mcp-allow-writes` | — | Allow MCP clients to send input and write memory. |
-+| `--list-controllers` | — | Must be the first argument. Print one `CONTROLLER {json}` line per connected controller (`name`, `device`, and `keys`: the default mapping of each button, stick and motion under its `sdl2-config.ini` key name, without the `player_N_` prefix), then exit. |
++| `--list-controllers` | — | Must be the first argument. Print one `CONTROLLER {json}` line per connected controller (`name`, `device`, and `keys`: the default mapping of each button, stick and motion under its `sdl2-config.ini` key name, without the `player_N_` prefix), then exit. Plugged-in Joy-Con are given up to 2 seconds each and 5 seconds in total to connect; one that does not answer is left out. |
  | `--pack-nup` | `<dump> [output.nup]` | Pack a loose dump and its updates and DLC into a NUP file, then exit. |
  | `--unpack-nup` | `<file.nup> [output-directory]` | Extract a NUP file into a loose dump, then exit. |
  | `--edit-nup` | `<file.nup>` | Rewrite default-language NUP metadata in place. Use the metadata options below. |
@@ -2004,6 +2004,290 @@ index cd798e15f1..92ca84c761 100644
  
      const auto launch = nup->FindLaunchProgram(requested_program_index);
      const auto base_index = nup->FindBasePackage(launch);
+diff --git a/src/input_common/drivers/joycon.cpp b/src/input_common/drivers/joycon.cpp
+index 6c176d2c86..d2a40f9f5b 100644
+--- a/src/input_common/drivers/joycon.cpp
++++ b/src/input_common/drivers/joycon.cpp
+@@ -4,6 +4,7 @@
+ // SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
+ #include <fmt/ranges.h>
+ 
+ #include "common/param_package.h"
+@@ -78,6 +79,30 @@ void Joycons::Setup() {
+     scan_thread = std::jthread([this](std::stop_token stop_token) { ScanThread(stop_token); });
+ }
+ 
++void Joycons::WaitForFirstScan(std::chrono::milliseconds limit,
++                               std::chrono::milliseconds device_limit) {
++    if (!scan_thread.joinable()) {
++        return;
++    }
++    const auto deadline = std::chrono::steady_clock::now() + limit;
++    std::unique_lock lock{scan_mutex};
++    while (!first_scan_finished) {
++        auto wake = deadline;
++        if (connection_start) {
++            wake = (std::min)(wake, *connection_start + device_limit);
++        }
++        scan_changed.wait_until(lock, wake);
++        const auto now = std::chrono::steady_clock::now();
++        if (now >= deadline) {
++            return;
++        }
++        if (connection_start && now >= *connection_start + device_limit) {
++            connection.request_stop();
++            connection_start.reset();
++        }
++    }
++}
++
+ void Joycons::ScanThread(std::stop_token stop_token) {
+     constexpr u16 nintendo_vendor_id = 0x057e;
+     Common::SetCurrentThreadName("JoyconScanThread");
+@@ -95,16 +120,21 @@ void Joycons::ScanThread(std::stop_token stop_token) {
+         SDL_hid_device_info* devs = SDL_hid_enumerate(nintendo_vendor_id, 0x0);
+         SDL_hid_device_info* cur_dev = devs;
+ 
+-        while (cur_dev) {
++        while (cur_dev && !stop_token.stop_requested()) {
+             if (IsDeviceNew(cur_dev)) {
+                 LOG_DEBUG(Input, "Device Found,type : {:04X} {:04X}", cur_dev->vendor_id,
+                           cur_dev->product_id);
+-                RegisterNewDevice(cur_dev);
++                RegisterNewDevice(cur_dev, stop_token);
+             }
+             cur_dev = cur_dev->next;
+         }
+ 
+         SDL_hid_free_enumeration(devs);
++        {
++            std::scoped_lock lock{scan_mutex};
++            first_scan_finished = true;
++        }
++        scan_changed.notify_all();
+     } while (Common::StoppableTimedWait(stop_token, std::chrono::milliseconds{250}));
+ }
+ 
+@@ -162,7 +192,7 @@ bool Joycons::IsDeviceNew(SDL_hid_device_info* device_info) const {
+     return true;
+ }
+ 
+-void Joycons::RegisterNewDevice(SDL_hid_device_info* device_info) {
++void Joycons::RegisterNewDevice(SDL_hid_device_info* device_info, std::stop_token stop_token) {
+     Joycon::ControllerType type{};
+     auto result = Joycon::JoyconDriver::GetDeviceType(device_info, type);
+     auto handle = GetNextFreeHandle(type);
+@@ -203,7 +233,17 @@ void Joycons::RegisterNewDevice(SDL_hid_device_info* device_info) {
+             }},
+         };
+ 
+-        handle->InitializeDevice(callbacks);
++        std::stop_source source;
++        const std::stop_callback on_stop{stop_token, [&source] { source.request_stop(); }};
++        {
++            std::scoped_lock lock{scan_mutex};
++            connection = source;
++            connection_start = std::chrono::steady_clock::now();
++        }
++        scan_changed.notify_all();
++        handle->InitializeDevice(callbacks, source.get_token());
++        std::scoped_lock lock{scan_mutex};
++        connection_start.reset();
+     }
+ }
+ 
+diff --git a/src/input_common/drivers/joycon.h b/src/input_common/drivers/joycon.h
+index b7d894b43f..9c58eded46 100644
+--- a/src/input_common/drivers/joycon.h
++++ b/src/input_common/drivers/joycon.h
+@@ -7,7 +7,12 @@
+ #pragma once
+ 
+ #include <array>
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++#include <optional>
+ #include <span>
++#include <stop_token>
+ #include <thread>
+ #include <SDL3/SDL_hidapi.h>
+ 
+@@ -32,6 +37,8 @@ public:
+ 
+     ~Joycons();
+ 
++    void WaitForFirstScan(std::chrono::milliseconds limit, std::chrono::milliseconds device_limit);
++
+     bool IsVibrationEnabled(const PadIdentifier& identifier) override;
+     Common::Input::DriverResult SetVibration(
+         const PadIdentifier& identifier, const Common::Input::VibrationStatus& vibration) override;
+@@ -75,7 +82,7 @@ private:
+ 
+     bool IsDeviceNew(SDL_hid_device_info* device_info) const;
+ 
+-    void RegisterNewDevice(SDL_hid_device_info* device_info);
++    void RegisterNewDevice(SDL_hid_device_info* device_info, std::stop_token stop_token);
+ 
+     std::shared_ptr<Joycon::JoyconDriver> GetNextFreeHandle(Joycon::ControllerType type) const;
+ 
+@@ -105,6 +112,12 @@ private:
+ 
+     Common::Input::NfcState TranslateDriverResult(Common::Input::DriverResult result) const;
+ 
++    std::mutex scan_mutex;
++    std::condition_variable scan_changed;
++    bool first_scan_finished{};
++    std::stop_source connection;
++    std::optional<std::chrono::steady_clock::time_point> connection_start;
++
+     std::jthread scan_thread;
+ 
+     std::array<std::shared_ptr<Joycon::JoyconDriver>, MaxSupportedControllers> left_joycons{};
+diff --git a/src/input_common/helpers/joycon_driver.cpp b/src/input_common/helpers/joycon_driver.cpp
+index 3424ead8b5..ef5d782508 100644
+--- a/src/input_common/helpers/joycon_driver.cpp
++++ b/src/input_common/helpers/joycon_driver.cpp
+@@ -64,11 +64,16 @@ Common::Input::DriverResult JoyconDriver::RequestDeviceAccess(SDL_hid_device_inf
+     return Common::Input::DriverResult::Success;
+ }
+ 
+-Common::Input::DriverResult JoyconDriver::InitializeDevice(const JoyconCallbacks& callbacks) {
++Common::Input::DriverResult JoyconDriver::InitializeDevice(const JoyconCallbacks& callbacks,
++                                                           std::stop_token cancel) {
+     if (!hidapi_handle->handle) {
+         return Common::Input::DriverResult::InvalidHandle;
+     }
+     std::scoped_lock lock{mutex};
++    hidapi_handle->cancel = cancel;
++    SCOPE_EXIT {
++        hidapi_handle->cancel = {};
++    };
+     disable_input_thread = true;
+ 
+     error_counter = 0;
+@@ -130,6 +135,11 @@ Common::Input::DriverResult JoyconDriver::InitializeDevice(const JoyconCallbacks
+ 
+     SetPollingMode();
+ 
++    if (cancel.stop_requested()) {
++        LOG_WARNING(Input, "Joy-Con port {} did not finish connecting", port);
++        return Common::Input::DriverResult::Timeout;
++    }
++
+     joycon_poller = std::make_unique<JoyconPoller>(device_type, left_stick_calibration,
+                                                    right_stick_calibration, motion_calibration);
+ 
+diff --git a/src/input_common/helpers/joycon_driver.h b/src/input_common/helpers/joycon_driver.h
+index b62846551b..8d92b10645 100644
+--- a/src/input_common/helpers/joycon_driver.h
++++ b/src/input_common/helpers/joycon_driver.h
+@@ -7,6 +7,7 @@
+ #include <functional>
+ #include <mutex>
+ #include <span>
++#include <stop_token>
+ #include <string>
+ #include <string_view>
+ #include <thread>
+@@ -34,7 +35,8 @@ public:
+     ~JoyconDriver();
+ 
+     Common::Input::DriverResult RequestDeviceAccess(SDL_hid_device_info* device_info);
+-    Common::Input::DriverResult InitializeDevice(const JoyconCallbacks& callbacks);
++    Common::Input::DriverResult InitializeDevice(const JoyconCallbacks& callbacks,
++                                                 std::stop_token cancel);
+     void Stop();
+ 
+     bool IsConnected() const;
+diff --git a/src/input_common/helpers/joycon_protocol/common_protocol.cpp b/src/input_common/helpers/joycon_protocol/common_protocol.cpp
+index 2e5ff95fa6..4ff751ca26 100644
+--- a/src/input_common/helpers/joycon_protocol/common_protocol.cpp
++++ b/src/input_common/helpers/joycon_protocol/common_protocol.cpp
+@@ -79,6 +79,9 @@ Common::Input::DriverResult JoyconCommonProtocol::GetSubCommandResponse(
+     constexpr int timeout_mili = 66;
+     constexpr int MaxTries = 10;
+     for (int tries = 0; tries < MaxTries; ++tries) {
++        if (hidapi_handle->cancel.stop_requested()) {
++            return Common::Input::DriverResult::Timeout;
++        }
+         const int result = SDL_hid_read_timeout(hidapi_handle->handle, reinterpret_cast<u8*>(&output),
+                                                 sizeof(SubCommandResponse), timeout_mili);
+         if (result < 0) {
+@@ -98,6 +101,9 @@ Common::Input::DriverResult JoyconCommonProtocol::SendSubCommand(SubCommand sc,
+                                                                  std::span<const u8> buffer,
+                                                                  SubCommandResponse& output) {
+     std::scoped_lock lock{hidapi_handle->report_mutex};
++    if (hidapi_handle->cancel.stop_requested()) {
++        return Common::Input::DriverResult::Timeout;
++    }
+     SubCommandPacket packet{
+         .output_report = OutputReport::RUMBLE_AND_SUBCMD,
+         .packet_counter = GetCounter(),
+diff --git a/src/input_common/helpers/joycon_protocol/joycon_types.h b/src/input_common/helpers/joycon_protocol/joycon_types.h
+index 7eef2d3f9b..fa4888d6bd 100644
+--- a/src/input_common/helpers/joycon_protocol/joycon_types.h
++++ b/src/input_common/helpers/joycon_protocol/joycon_types.h
+@@ -9,6 +9,7 @@
+ 
+ #include <array>
+ #include <functional>
++#include <stop_token>
+ #include <mutex>
+ #include <vector>
+ 
+@@ -498,6 +499,7 @@ struct JoyconHandle {
+     std::mutex report_mutex;
+     SDL_hid_device* handle = nullptr;
+     u8 packet_counter{};
++    std::stop_token cancel;
+ };
+ 
+ struct MCUConfig {
+diff --git a/src/input_common/main.cpp b/src/input_common/main.cpp
+index d2ef6319cf..47a5802457 100644
+--- a/src/input_common/main.cpp
++++ b/src/input_common/main.cpp
+@@ -437,6 +437,14 @@ const VirtualGamepad* InputSubsystem::GetVirtualGamepad() const {
+     return impl->virtual_gamepad.get();
+ }
+ 
++void InputSubsystem::WaitForControllers(
++    [[maybe_unused]] std::chrono::milliseconds limit,
++    [[maybe_unused]] std::chrono::milliseconds device_limit) const {
++#ifdef HAVE_SDL3
++    impl->joycon->WaitForFirstScan(limit, device_limit);
++#endif
++}
++
+ std::vector<Common::ParamPackage> InputSubsystem::GetInputDevices() const {
+     return impl->GetInputDevices();
+ }
+diff --git a/src/input_common/main.h b/src/input_common/main.h
+index 9b02a6c3c3..02ba655462 100644
+--- a/src/input_common/main.h
++++ b/src/input_common/main.h
+@@ -6,6 +6,7 @@
+ 
+ #pragma once
+ 
++#include <chrono>
+ #include <memory>
+ #include <string>
+ #include "common/container/unordered_map.h"
+@@ -102,6 +103,9 @@ public:
+ 
+     [[nodiscard]] const VirtualGamepad* GetVirtualGamepad() const;
+ 
++    void WaitForControllers(std::chrono::milliseconds limit,
++                            std::chrono::milliseconds device_limit) const;
++
+     [[nodiscard]] std::vector<Common::ParamPackage> GetInputDevices() const;
+ 
+     [[nodiscard]] AnalogMapping GetAnalogMappingForDevice(const Common::ParamPackage& device) const;
 diff --git a/src/shader_recompiler/CMakeLists.txt b/src/shader_recompiler/CMakeLists.txt
 index 3820497d9f..71cc2ea963 100644
 --- a/src/shader_recompiler/CMakeLists.txt
@@ -4453,7 +4737,7 @@ index bb0e5edac6..ed3dee6224 100644
                           SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | Nx2HiddenWindowFlags());
  
 diff --git a/src/yuzu_cmd/yuzu.cpp b/src/yuzu_cmd/yuzu.cpp
-index 29b9fae907..2670c445e3 100644
+index 29b9fae907..68ff96250e 100644
 --- a/src/yuzu_cmd/yuzu.cpp
 +++ b/src/yuzu_cmd/yuzu.cpp
 @@ -73,6 +73,7 @@
@@ -4464,7 +4748,7 @@ index 29b9fae907..2670c445e3 100644
  #include "video_core/shader_warm/shader_warm_builder.h"
  #include "yuzu_cmd/emu_window/emu_window_sdl3.h"
  #ifdef HAS_OPENGL
-@@ -538,6 +539,53 @@ static bool EditNup(const Core::LaunchParams& lp) {
+@@ -538,6 +539,54 @@ static bool EditNup(const Core::LaunchParams& lp) {
      }
  }
  
@@ -4487,6 +4771,7 @@ index 29b9fae907..2670c445e3 100644
 +static bool ListControllers() {
 +    InputCommon::InputSubsystem input;
 +    input.Initialize();
++    input.WaitForControllers(std::chrono::seconds{5}, std::chrono::seconds{2});
 +    for (const auto& device : input.GetInputDevices()) {
 +        const std::string engine = device.Get("engine", "");
 +        if (engine != "sdl" && engine != "joycon") {
@@ -4518,7 +4803,7 @@ index 29b9fae907..2670c445e3 100644
  static bool BuildWarm(Core::System& system, int argc, char** argv) {
      namespace ShaderWarm = VideoCommon::ShaderWarm;
      if (argc < 5) {
-@@ -601,9 +649,63 @@ static bool BuildWarm(Core::System& system, int argc, char** argv) {
+@@ -601,9 +650,63 @@ static bool BuildWarm(Core::System& system, int argc, char** argv) {
      return result.ok;
  }
  
@@ -4582,7 +4867,7 @@ index 29b9fae907..2670c445e3 100644
  #ifdef _WIN32
      SetUnhandledExceptionFilter(WriteCrashDump);
  #endif
-@@ -629,6 +731,10 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
+@@ -629,6 +732,10 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
      Common::Log::SetColorConsoleBackendEnabled(true);
      Common::Log::Start();
  

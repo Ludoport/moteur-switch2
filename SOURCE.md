@@ -10,7 +10,7 @@
 
 ## Nos changements
 
-`ludoport.patch` (dans ce dossier) contient **tous** les changements par rapport à ce commit, tels que compilés dans cet exe. Appliqué sur `93433b0cf9`, il redonne exactement l'arbre de notre commit `a64067f0a4` (vérifié). Pour reconstruire :
+`ludoport.patch` (dans ce dossier) contient **tous** les changements par rapport à ce commit, tels que compilés dans cet exe. Appliqué sur `93433b0cf9`, il redonne exactement l'arbre de notre commit `6ff277670b` (vérifié). Pour reconstruire :
 
 ```
 git clone https://github.com/Eglantine-Community/Eglantine
@@ -47,7 +47,8 @@ Nos correctifs, pas encore proposés à Eglantine :
 - si le fichier temporaire d'un gros fichier compressé du `.nup` ne peut pas être écrit (disque plein), le moteur le garde en mémoire au lieu de rendre des lectures vides (arrêt de Mario Tennis et plantage de Metroid quand le disque était plein) ;
 - fenêtre aux couleurs du lanceur. Si `POKEPC_TITRE` est défini, le titre de la fenêtre est exactement sa valeur. Si `POKEPC_ICONE` donne un PNG, il sert d'icône de fenêtre. Avec `POKEPC_TITRE` seul, la fenêtre n'a pas l'icône Eglantine. L'exe porte l'icône de Ludoport (`dist/ludoport.ico`) ;
 - `eden-cli --list-controllers` écrit une ligne `CONTROLLER {json}` par manette branchée (nom, appareil, touches par défaut de chaque bouton, stick et capteur), pour que le lanceur règle les joueurs 1 à 8 ;
-- **nouveau** : `EDEN_NX2_NUP_KEEP_GIB` règle la place maximale, en Gio entiers, des gros fichiers de `.nup` gardés décompressés dans `user/cache/nup` (32 sans réglage ; 0 : rien n'est gardé). Les plus anciennement utilisés sont effacés d'abord ;
+- **nouveau** : `--list-controllers` attend que les Joy-Con de Switch 1 branchés soient connectés avant d'écrire la liste (2 s au plus par Joy-Con, 5 s en tout ; aucune attente sans Joy-Con). Celui qui ne répond pas est laissé de côté, et il ne retarde plus la fermeture du moteur. Vérifié avec des Joy-Con simulés, pas avec de vrais Joy-Con ;
+- `EDEN_NX2_NUP_KEEP_GIB` règle la place maximale, en Gio entiers, des gros fichiers de `.nup` gardés décompressés dans `user/cache/nup` (32 sans réglage ; 0 : rien n'est gardé). Les plus anciennement utilisés sont effacés d'abord ;
 - un test du cache des pipelines compare les dates de fichiers en booléens, pour compiler avec la libc++ de Clang 23.
 
 Dépendance modifiée : sirit v1.0.5 (téléchargé par CPM) a reçu un `#include <cstdlib>` dans `src/stream.h` pour compiler avec Clang 23 ; la même correction est dans la PR Eglantine #538.
